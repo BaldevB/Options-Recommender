@@ -107,7 +107,10 @@ HIGH_RISK_UNIVERSE: List[str] = list(dict.fromkeys(
 
 # Dedicated 0DTE High-Velocity Universe (Highest Intraday Options Volume)
 ZERO_DTE_UNIVERSE: List[str] = [
-    "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "AMD", "META", "AMZN", "MSFT"
+    # Broad index/sector ETFs plus heavily traded mega-cap options names.
+    "SPY", "QQQ", "DIA", "IWM", "XLF", "XLK", "XLE", "SMH", "TLT", "GLD", "SLV",
+    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "TSLA", "AMD", "AVGO",
+    "NFLX", "JPM", "COIN", "PLTR", "MSTR", "INTC", "BAC", "ORCL", "COST", "WMT"
 ]
 
 # Flattened list of all unique tickers across standard watchlist & commodities
