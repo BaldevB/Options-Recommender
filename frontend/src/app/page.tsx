@@ -983,6 +983,66 @@ export default function Home() {
               </div>
             )}
 
+            {/* Dealer Gamma Exposure (GEX) Strip */}
+            {data?.gex && (
+              <div className="mb-6 rounded-xl border border-purple-500/30 bg-gradient-to-r from-[#110e24] via-[#0c1324] to-[#080d18] p-4 shadow-lg">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider text-purple-300 border border-purple-500/40">
+                      DEALER GEX PROFILE
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold border ${
+                        data.gex.gex_regime === "POSITIVE_GAMMA"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                          : data.gex.gex_regime === "NEGATIVE_GAMMA"
+                          ? "bg-rose-500/15 text-rose-300 border-rose-500/35"
+                          : "bg-slate-800 text-slate-300 border-slate-700"
+                      }`}
+                    >
+                      {data.gex.gex_regime === "POSITIVE_GAMMA"
+                        ? "+GEX Pinning"
+                        : data.gex.gex_regime === "NEGATIVE_GAMMA"
+                        ? "-GEX Breakout"
+                        : "GEX Neutral"}
+                    </span>
+                    <span className="text-xs font-mono text-slate-300">
+                      Net GEX:{" "}
+                      <strong className={(data.gex.total_net_gex_millions || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                        {(data.gex.total_net_gex_millions || 0) >= 0 ? "+" : ""}
+                        {(data.gex.total_net_gex_millions || 0).toFixed(2)}M
+                      </strong>
+                    </span>
+                    {data.gex.call_wall != null && (
+                      <span className="text-xs font-mono text-slate-400">
+                        Call Wall: <strong className="text-emerald-300">${data.gex.call_wall.toFixed(2)}</strong>
+                      </span>
+                    )}
+                    {data.gex.put_wall != null && (
+                      <span className="text-xs font-mono text-slate-400">
+                        Put Wall: <strong className="text-rose-300">${data.gex.put_wall.toFixed(2)}</strong>
+                      </span>
+                    )}
+                    {data.gex.zero_gamma_level != null && (
+                      <span className="text-xs font-mono text-slate-400">
+                        Zero-Gamma Flip: <strong className="text-amber-300">${data.gex.zero_gamma_level.toFixed(2)}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("chain_matrix")}
+                    className="rounded-lg border border-purple-500/35 bg-purple-500/15 px-3 py-1 text-[11px] font-bold text-purple-200 hover:bg-purple-500/25 transition"
+                  >
+                    Strike GEX Ladder ➔
+                  </button>
+                </div>
+                {data.gex.strategy_bias && (
+                  <p className="mt-2 text-xs text-slate-300">{data.gex.strategy_bias}</p>
+                )}
+              </div>
+            )}
+
             {/* Main Interactive Grid: Chart & Contract Spotlight */}
             <div className="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
               {/* Left Column: TradingView Chart (7 cols) */}
@@ -1003,6 +1063,11 @@ export default function Home() {
                           <span className="text-xs font-semibold text-slate-400">
                             {primaryOpt.expiration} ({primaryOpt.dte}d DTE)
                           </span>
+                          {primaryOpt.quote_mode === "last_trade" && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 border border-amber-500/35">
+                              After-Hours (Last Trade)
+                            </span>
+                          )}
                         </div>
                         <h3 className="mt-1 text-lg font-bold text-white">
                           ${primaryOpt.strike.toFixed(2)} {primaryOpt.type}
@@ -1011,6 +1076,11 @@ export default function Home() {
                           Delta: {primaryOpt.delta > 0 ? "+" : ""}
                           {primaryOpt.delta.toFixed(2)}Δ (Target 0.30–0.55)
                         </div>
+                        {primaryOpt.gex_note && (
+                          <div className="mt-1 text-[11px] text-purple-300">
+                            {primaryOpt.gex_note}
+                          </div>
+                        )}
                       </div>
 
                       <div className="text-right">
@@ -1161,8 +1231,8 @@ export default function Home() {
                   <div className="flex h-full items-center justify-center rounded-xl border border-slate-800 bg-[#0c1322] p-8 text-center text-slate-400">
                     <div>
                       <Minus className="mx-auto h-8 w-8 text-slate-500 mb-2" />
-                      <p className="text-sm">Neutral signal or active blackout.</p>
-                      <p className="text-xs text-slate-500">No directional contract recommended.</p>
+                      <p className="text-sm">No contract passed screening or blackout is active.</p>
+                      <p className="text-xs text-slate-500">Check Chain Matrix GEX walls or 0DTE Flash Lab for alternate strikes.</p>
                     </div>
                   </div>
                 )}

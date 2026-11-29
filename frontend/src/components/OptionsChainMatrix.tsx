@@ -17,6 +17,8 @@ import {
   Zap,
   Wallet,
   CheckCircle2,
+  Activity,
+  BarChart3,
 } from "lucide-react";
 
 const PayoffChart = dynamic(() => import("@/components/PayoffChart"), {
@@ -147,7 +149,25 @@ export default function OptionsChainMatrix({
   }, [data?.strikes, strikeRange, strikeSearch, inspectedOption?.type]);
 
   const analytics = data?.analytics || {};
+  const gex = data?.gex || null;
   const spotPrice = data?.current_price || 0;
+
+  const visibleGexStrikes = useMemo(() => {
+    if (!gex?.strikes || gex.strikes.length === 0) return [];
+    const list = [...gex.strikes];
+    if (list.length <= 16) return list;
+    let closestIdx = 0;
+    let minDiff = Infinity;
+    list.forEach((s: any, idx: number) => {
+      const diff = Math.abs(s.strike - spotPrice);
+      if (diff < minDiff) {
+        minDiff = diff;
+        closestIdx = idx;
+      }
+    });
+    const start = Math.max(0, closestIdx - 7);
+    return list.slice(start, Math.min(list.length, start + 15));
+  }, [gex?.strikes, spotPrice]);
 
   const handleSelectContract = (row: any, type: "CALL" | "PUT") => {
     const contractData = type === "CALL" ? row.call : row.put;
@@ -392,6 +412,133 @@ useEffect(() => {
         </div>
       </div>
 
+      {/* ----------------- DEALER GAMMA EXPOSURE (GEX) PROFILE ----------------- */}
+      {gex && (
+        <div className="rounded-2xl border border-purple-500/35 bg-gradient-to-br from-[#110e24] via-[#0b1324] to-[#080d18] p-5 shadow-2xl">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+            <div className="flex items-center space-x-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-500/20 text-purple-300 border border-purple-500/35">
+                <Activity className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex items-center space-x-2">
+                  <h3 className="text-sm font-black uppercase tracking-wider text-white">
+                    Dealer Gamma Exposure (GEX) Profile
+                  </h3>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-black border ${
+                      gex.gex_regime === "POSITIVE_GAMMA"
+                        ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                        : gex.gex_regime === "NEGATIVE_GAMMA"
+                        ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
+                        : "bg-slate-800 text-slate-300 border-slate-700"
+                    }`}
+                  >
+                    {gex.gex_regime === "POSITIVE_GAMMA"
+                      ? "+GEX PINNING REGIME"
+                      : gex.gex_regime === "NEGATIVE_GAMMA"
+                      ? "-GEX VOLATILITY EXPANSION"
+                      : "NEUTRAL GAMMA"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-300">{gex.strategy_bias}</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-slate-800 bg-[#080d18] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Net GEX (All Strikes)</div>
+              <div className={`mt-1 text-lg font-black font-mono ${(gex.total_net_gex_millions || 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                {(gex.total_net_gex_millions || 0) >= 0 ? "+" : ""}
+                {(gex.total_net_gex_millions || 0).toFixed(2)}M
+              </div>
+              <div className="mt-0.5 text-[10px] text-slate-400">Dealer Net Gamma / 1% Move</div>
+            </div>
+
+            <div className="rounded-xl border border-emerald-500/30 bg-[#081512] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Call Wall (Resistance)</div>
+              <div className="mt-1 text-lg font-black font-mono text-white">
+                {gex.call_wall != null ? `$${gex.call_wall.toFixed(2)}` : "N/A"}
+              </div>
+              <div className="mt-0.5 text-[10px] text-emerald-300/80">
+                Max Positive Gamma Magnet
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-rose-500/30 bg-[#170b11] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-rose-400">Put Wall (Support)</div>
+              <div className="mt-1 text-lg font-black font-mono text-white">
+                {gex.put_wall != null ? `$${gex.put_wall.toFixed(2)}` : "N/A"}
+              </div>
+              <div className="mt-0.5 text-[10px] text-rose-300/80">
+                Max Negative Gamma Support
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-amber-500/30 bg-[#171209] p-3">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">Zero-Gamma Flip</div>
+              <div className="mt-1 text-lg font-black font-mono text-white">
+                {gex.zero_gamma_level != null ? `$${gex.zero_gamma_level.toFixed(2)}` : "N/A"}
+              </div>
+              <div className="mt-0.5 text-[10px] text-amber-300/90 font-semibold">
+                Spot vs Flip: {gex.spot_vs_flip ? gex.spot_vs_flip.replace("_", " ") : "N/A"}
+              </div>
+            </div>
+          </div>
+
+          {/* Strike-by-Strike Net GEX Bar Visualization */}
+          {visibleGexStrikes.length > 0 && (() => {
+            const maxAbs = Math.max(
+              1e-6,
+              ...visibleGexStrikes.map((s: any) => Math.abs(s.net_gex || 0))
+            );
+            return (
+              <div className="mt-4 rounded-xl border border-slate-800/90 bg-[#070c16] p-3.5">
+                <div className="mb-2.5 flex items-center justify-between text-[11px] text-slate-400">
+                  <span className="flex items-center space-x-1.5 font-bold uppercase tracking-wider text-purple-300">
+                    <BarChart3 className="h-3.5 w-3.5 text-purple-400" />
+                    <span>Net Gamma Exposure by Strike (Spot ${spotPrice.toFixed(2)})</span>
+                  </span>
+                  <div className="flex items-center space-x-3 text-[10px]">
+                    <span className="text-emerald-400">■ +GEX (Call Wall / Pin)</span>
+                    <span className="text-rose-400">■ -GEX (Put Wall / Accel)</span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-[11px] font-mono">
+                  {visibleGexStrikes.map((lvl: any) => {
+                    const val = lvl.net_gex || 0;
+                    const pct = Math.min(100, Math.round((Math.abs(val) / maxAbs) * 100));
+                    const isPos = val >= 0;
+                    const isCW = gex.call_wall != null && Math.abs(lvl.strike - gex.call_wall) < 0.01;
+                    const isPW = gex.put_wall != null && Math.abs(lvl.strike - gex.put_wall) < 0.01;
+                    const isMG = gex.max_gamma_strike != null && Math.abs(lvl.strike - gex.max_gamma_strike) < 0.01;
+                    const isNearSpot = Math.abs(lvl.strike - spotPrice) <= Math.max(0.5, spotPrice * 0.008);
+                    return (
+                      <div key={lvl.strike} className={`flex items-center space-x-2 rounded px-2 py-1 ${isNearSpot ? "bg-amber-500/10 border border-amber-500/30" : "bg-[#0b1220]"}`}>
+                        <span className="w-14 shrink-0 font-bold text-white">${lvl.strike.toFixed(0)}</span>
+                        <div className="flex-1 h-2 rounded-full bg-slate-800/90 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${isPos ? "bg-emerald-500" : "bg-rose-500"}`}
+                            style={{ width: `${Math.max(4, pct)}%` }}
+                          />
+                        </div>
+                        <span className={`w-16 shrink-0 text-right ${isPos ? "text-emerald-400" : "text-rose-400"}`}>
+                          {isPos ? "+" : ""}{(val / 1e6).toFixed(2)}M
+                        </span>
+                        <span className="w-8 shrink-0 text-right text-[9px] font-sans font-black">
+                          {isCW ? <span className="text-emerald-300">CW</span> : isPW ? <span className="text-rose-300">PW</span> : isMG ? <span className="text-purple-300">MG</span> : ""}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
       {/* ----------------- FILTER AND SEARCH BAR ----------------- */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-[#0a101d] px-4 py-2.5 text-xs">
         <div className="flex items-center space-x-2">
@@ -511,8 +658,8 @@ useEffect(() => {
                   <th colSpan={7} className="py-2 text-emerald-400 bg-emerald-950/20 border-r border-slate-800">
                     CALLS (Click to inspect)
                   </th>
-                  <th className="py-2 text-white bg-slate-900 border-r border-l border-slate-800">
-                    STRIKE
+                  <th colSpan={2} className="py-2 text-white bg-slate-900 border-r border-l border-slate-800">
+                    STRIKE / NET GEX
                   </th>
                   <th colSpan={7} className="py-2 text-rose-400 bg-rose-950/20 border-l border-slate-800">
                     PUTS (Click to inspect)
@@ -531,8 +678,11 @@ useEffect(() => {
                   <th className="py-2 px-2 text-right border-r border-slate-800">Bid / Ask</th>
 
                   {/* Strike center column */}
-                  <th className="py-2 px-3 text-center bg-slate-900/60 text-white font-bold border-r border-l border-slate-800">
+                  <th className="py-2 px-3 text-center bg-slate-900/60 text-white font-bold border-l border-slate-800">
                     Strike
+                  </th>
+                  <th className="py-2 px-2 text-center bg-slate-900/60 text-purple-300 font-bold border-r border-slate-800">
+                    Net GEX
                   </th>
 
                   {/* Puts columns */}
@@ -634,7 +784,7 @@ useEffect(() => {
 
                       {/* STRIKE CENTER COLUMN */}
                       <td
-                        className={`py-2 px-2 font-bold text-center border-r border-l border-slate-800 ${
+                        className={`py-2 px-2 font-bold text-center border-l border-slate-800 ${
                           isAtm
                             ? "bg-amber-500/20 text-amber-300 font-black"
                             : isMaxPain
@@ -652,6 +802,37 @@ useEffect(() => {
                           {isMaxPain && (
                             <span className="rounded bg-purple-500 px-1 py-0.2 text-[9px] font-black text-white">
                               PAIN
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* NET GEX CENTER COLUMN */}
+                      <td className="py-2 px-2 text-center bg-[#0c1322] border-r border-slate-800 font-mono text-[10px]">
+                        <div className="flex items-center justify-center space-x-1">
+                          {row.net_gex !== undefined && row.net_gex !== null ? (
+                            <span className={row.net_gex >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                              {row.net_gex >= 0 ? "+" : ""}
+                              {Math.abs(row.net_gex) >= 1e6
+                                ? `${(row.net_gex / 1e6).toFixed(2)}M`
+                                : `${(row.net_gex / 1e3).toFixed(0)}K`}
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">-</span>
+                          )}
+                          {row.is_call_wall && (
+                            <span className="rounded bg-emerald-500/20 border border-emerald-500/40 px-1 text-[8px] font-black text-emerald-300">
+                              CW
+                            </span>
+                          )}
+                          {row.is_put_wall && (
+                            <span className="rounded bg-rose-500/20 border border-rose-500/40 px-1 text-[8px] font-black text-rose-300">
+                              PW
+                            </span>
+                          )}
+                          {!row.is_call_wall && !row.is_put_wall && row.is_max_gamma && (
+                            <span className="rounded bg-purple-500/20 border border-purple-500/40 px-1 text-[8px] font-black text-purple-300">
+                              MG
                             </span>
                           )}
                         </div>

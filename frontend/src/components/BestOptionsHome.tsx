@@ -47,7 +47,8 @@ export interface OptionRecommendation {
   bias: "BULLISH" | "BEARISH";
   confidence_pct: number;
   strategy_label: string;
-  strategy_category: "DIRECTIONAL" | "MOONSHOT" | "ZERO_DTE" | "COMMODITIES" | "AI";
+  strategy_category: "DIRECTIONAL" | "MOONSHOT" | "ZERO_DTE" | "COMMODITIES" | "AI" | "GEX_PLAY";
+  strategy_tags?: string[];
   contract: string;
   contract_name: string;
   option_type: "CALL" | "PUT";
@@ -78,6 +79,13 @@ export interface OptionRecommendation {
   sector_label: string;
   rationale: string[];
   vertical_spread?: SpreadData;
+  quote_mode?: "live_quote" | "last_trade" | string;
+  gex_regime?: "POSITIVE_GAMMA" | "NEGATIVE_GAMMA" | "NEUTRAL" | string | null;
+  net_gex_millions?: number | null;
+  call_wall?: number | null;
+  put_wall?: number | null;
+  zero_gamma_level?: number | null;
+  gex_signal?: string | null;
   // Edge model (absent for curated sample ideas)
   edge_score?: number | null;
   execution_score?: number | null;
@@ -114,7 +122,7 @@ export default function BestOptionsHome({
 }: BestOptionsHomeProps) {
   const [recommendations, setRecommendations] = useState<OptionRecommendation[]>([]);
   const [marketRegime, setMarketRegime] = useState<{
-    vix: number;
+    vix: number | null;
     regime: string;
     headline: string;
     updated_at: string;
@@ -128,6 +136,7 @@ export default function BestOptionsHome({
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sortBy, setSortBy] = useState<string>("score");
   const [liveStatus, setLiveStatus] = useState<{ state: string; message: string } | null>(null);
+  const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({});
   const [viewMode, setViewMode] = useState<"grid" | "table">("grid");
   const [boughtMap, setBoughtMap] = useState<Record<string, boolean>>({});
 
@@ -204,6 +213,9 @@ export default function BestOptionsHome({
       const data = await res.json();
       setRecommendations(data.items || []);
       setLiveStatus(data.live_status || null);
+      if (data.category_counts) {
+        setCategoryCounts(data.category_counts);
+      }
       if (data.market_regime) {
         setMarketRegime(data.market_regime);
       }
@@ -283,6 +295,7 @@ export default function BestOptionsHome({
     { id: "DIRECTIONAL", label: "High-Conviction Directional", icon: Zap, color: "text-cyan-400" },
     { id: "MOONSHOT", label: "Asymmetric Moonshots", icon: Flame, color: "text-rose-400" },
     { id: "ZERO_DTE", label: "0DTE Flash Scalps", icon: Sparkles, color: "text-amber-400" },
+    { id: "GEX_PLAY", label: "Gamma Exposure (GEX)", icon: Activity, color: "text-purple-400" },
     { id: "AI", label: "AI & Tech Ecosystem", icon: Layers, color: "text-indigo-400" },
     { id: "COMMODITIES", label: "Commodities & Uranium", icon: Shield, color: "text-emerald-400" },
   ];
@@ -295,6 +308,8 @@ export default function BestOptionsHome({
         return <span className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-bold text-rose-300">MOONSHOT LOTTO</span>;
       case "ZERO_DTE":
         return <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-300">0DTE FLASH</span>;
+      case "GEX_PLAY":
+        return <span className="rounded-md border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 text-[10px] font-bold text-purple-300">GEX PLAY</span>;
       case "COMMODITIES":
         return <span className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-300">COMMODITY PLAY</span>;
       case "AI":
@@ -359,7 +374,9 @@ export default function BestOptionsHome({
                   <Activity className="h-3.5 w-3.5 text-cyan-400 inline mr-1" />
                   Market Regime
                 </span>
-                <span className="font-mono text-cyan-300 font-bold">VIX {marketRegime.vix.toFixed(1)}</span>
+                <span className="font-mono text-cyan-300 font-bold">
+                  VIX {marketRegime.vix != null ? marketRegime.vix.toFixed(1) : "N/A"}
+                </span>
               </div>
               <div className="text-sm font-bold text-white mb-1">
                 {marketRegime.regime}
@@ -440,6 +457,17 @@ export default function BestOptionsHome({
               >
                 <Icon className={`h-3.5 w-3.5 ${isSelected ? "text-slate-950" : cat.color || "text-slate-400"}`} />
                 <span>{cat.label}</span>
+                {categoryCounts[cat.id] !== undefined && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-bold ${
+                      isSelected
+                        ? "bg-slate-950/20 text-slate-950"
+                        : "bg-slate-800/80 text-slate-300"
+                    }`}
+                  >
+                    {categoryCounts[cat.id]}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -494,6 +522,7 @@ export default function BestOptionsHome({
               >
                 <option value="score">Highest Confidence</option>
                 <option value="edge">Best Edge (simulated payoff)</option>
+                <option value="gex">Highest Gamma Exposure (GEX)</option>
                 <option value="win_rate">Probability of Profit (POP)</option>
                 <option value="rr_ratio">Best Risk / Reward (R:R)</option>
                 <option value="price">Lowest Contract Cost</option>
@@ -669,8 +698,42 @@ export default function BestOptionsHome({
                       <span className="rounded bg-cyan-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300 border border-cyan-800/40">
                         {rec.confidence_pct.toFixed(0)}% Conf
                       </span>
+                      {rec.quote_mode === "last_trade" && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 border border-amber-500/35">
+                          After-Hours (Last Trade)
+                        </span>
+                      )}
                     </div>
                   </div>
+
+                  {/* GEX Regime Micro-Strip */}
+                  {rec.gex_regime && (
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-purple-500/25 bg-[#0e1226] px-2.5 py-1.5 text-[10px]">
+                      <div className="flex items-center space-x-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-bold ${
+                            rec.gex_regime === "POSITIVE_GAMMA"
+                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                              : rec.gex_regime === "NEGATIVE_GAMMA"
+                              ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                              : "bg-slate-800 text-slate-300 border border-slate-700"
+                          }`}
+                        >
+                          {rec.gex_regime === "POSITIVE_GAMMA" ? "+GEX Pin" : rec.gex_regime === "NEGATIVE_GAMMA" ? "-GEX Breakout" : "GEX Neutral"}
+                        </span>
+                        {rec.net_gex_millions !== null && rec.net_gex_millions !== undefined && (
+                          <span className="font-mono text-slate-300">
+                            {rec.net_gex_millions >= 0 ? "+" : ""}{rec.net_gex_millions.toFixed(1)}M
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center space-x-2 font-mono text-slate-400">
+                        {rec.call_wall != null && <span>CW <strong className="text-emerald-300">${rec.call_wall.toFixed(0)}</strong></span>}
+                        {rec.put_wall != null && <span>PW <strong className="text-rose-300">${rec.put_wall.toFixed(0)}</strong></span>}
+                        {rec.zero_gamma_level != null && <span>Flip <strong className="text-amber-300">${rec.zero_gamma_level.toFixed(0)}</strong></span>}
+                      </div>
+                    </div>
+                  )}
 
                   {/* STRUCTURE TOGGLE: SINGLE-LEG VS DEFINED-RISK SPREAD */}
                   <div className="mb-3 flex items-center justify-between rounded-lg border border-slate-800/80 bg-[#0d1424] p-1 text-[11px]">
@@ -1149,7 +1212,12 @@ export default function BestOptionsHome({
                       </td>
 
                       <td className="px-3 py-3 whitespace-nowrap text-right font-mono font-bold text-emerald-400">
-                        ${rec.ask.toFixed(2)}
+                        <div>${rec.ask.toFixed(2)}</div>
+                        {rec.quote_mode === "last_trade" && (
+                          <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[9px] font-semibold text-amber-300 border border-amber-500/30">
+                            Last Trade
+                          </span>
+                        )}
                       </td>
 
                       <td className="px-3 py-3 whitespace-nowrap text-center font-mono font-semibold text-cyan-300">

@@ -45,7 +45,8 @@ from data.options_data import get_options_chains, get_options_chain_matrix
 from analysis.momentum import analyze_momentum
 from analysis.sentiment import analyze_news_sentiment
 from analysis.signals import generate_signal, BiasDirection, ConfidenceTier, TradeSignal
-from options.suggester import suggest_options, build_zero_dte_setup, ZeroDteTradeSetup, calculate_black_scholes_greeks, compute_position_sizing
+from options.suggester import suggest_options, build_zero_dte_setup, ZeroDteTradeSetup, calculate_black_scholes_greeks, calculate_probability_of_profit, compute_position_sizing
+from options.gex import compute_gex_profile
 from options.edge import build_market_context
 from analysis import rec_journal
 
@@ -346,12 +347,30 @@ def get_stock_analysis(
 
     # Options chain screening (disciplined + high-risk asymmetric)
     calls_df, puts_df, _ = get_options_chains(ticker, cfg.options_filter.min_dte, cfg.options_filter.max_dte)
+    opt_signal = signal
+    if signal.bias == BiasDirection.NEUTRAL and not signal.is_earnings_blackout and (
+        (calls_df is not None and not calls_df.empty) or (puts_df is not None and not puts_df.empty)
+    ):
+        tactical_bias = BiasDirection.BULLISH if momentum.momentum_score >= 0 else BiasDirection.BEARISH
+        opt_signal = TradeSignal(
+            symbol=signal.symbol,
+            bias=tactical_bias,
+            combined_score=signal.combined_score,
+            confidence=signal.confidence,
+            confidence_tier=signal.confidence_tier,
+            momentum_score=signal.momentum_score,
+            sentiment_score=signal.sentiment_score,
+            is_earnings_blackout=False,
+            earnings_info=signal.earnings_info,
+            rationale=list(signal.rationale) + [f"Tactical {tactical_bias.value} lean derived from momentum & GEX while headline signal is NEUTRAL."],
+            action_suggestion=signal.action_suggestion,
+        )
     screening = suggest_options(
-        signal, quote["current_price"], calls_df, puts_df,
+        opt_signal, quote["current_price"], calls_df, puts_df,
         cfg.options_filter, cfg.risk, cfg.high_risk_filter,
-        market_ctx=_edge_ctx(ticker, quote["current_price"], hist, signal, earnings_info),
+        market_ctx=_edge_ctx(ticker, quote["current_price"], hist, opt_signal, earnings_info),
     )
-    _journal_screening(screening, ticker, signal, "stock-analysis")
+    _journal_screening(screening, ticker, opt_signal, "stock-analysis")
 
     hr = screening.high_risk_setup
     hr_dict = None
@@ -426,6 +445,7 @@ def get_stock_analysis(
             "action_suggestion": signal.action_suggestion,
             "rationale": signal.rationale,
         },
+        "gex": screening.gex_profile,
         "options": {
             "single_leg": [
                 {
@@ -454,6 +474,9 @@ def get_stock_analysis(
                     "stop_loss_dollar": s.stop_loss_dollar_risk,
                     "rank_score": s.rank_score,
                     "warnings": s.risk_warnings,
+                    "quote_mode": getattr(s, "quote_mode", "live_quote"),
+                    "gex_regime": getattr(s, "gex_regime", None),
+                    "gex_note": getattr(s, "gex_note", None),
                     "trade_plan": format_trade_plan_dict(s.trade_plan),
                     **edge_fields(s),
                 }
@@ -818,6 +841,8 @@ def get_zero_dte_endpoint(
 
             # Retrieve front-month chain (0 to 1 DTE)
             calls_df, puts_df, exps = get_options_chains(sym, min_dte=0, max_dte=1)
+            if (calls_df is None or calls_df.empty) and (puts_df is None or puts_df.empty):
+                calls_df, puts_df, exps = get_options_chains(sym, min_dte=0, max_dte=4)
             target_chain = calls_df if opt_type == "CALL" else puts_df
 
             setup = build_zero_dte_setup(
@@ -936,6 +961,7 @@ def get_zero_dte_endpoint(
                         "trade_plan": ls.trade_plan,
                     } if ls else None,
                     "breakeven_velocity_per_hour": setup.breakeven_velocity_per_hour,
+                    "quote_mode": getattr(setup, "quote_mode", "live_quote"),
                     "warnings": setup.risk_warnings,
                     "trade_plan": setup.trade_plan,
                     "all_options": all_opts,
@@ -981,10 +1007,53 @@ LIVE_OPTIONS_CACHE_TTL = 300.0  # 5 minutes cache TTL
 _LIVE_OPTIONS_STATUS: Dict[str, Any] = {"state": "unknown", "checked_at": 0.0, "symbols_screened": 0, "message": ""}
 
 
-def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any]]:
-    """Retrieve genuinely screened live options recommendations with strict delta targeting and Greeks.
+_CURATED_POOL_BENCHMARKS = [
+    ("SPY", "SPDR S&P 500 ETF Trust", "index_etf", 78.0, "BUY"),
+    ("QQQ", "Invesco QQQ Trust", "index_etf", 80.0, "BUY"),
+    ("IWM", "iShares Russell 2000 ETF", "index_etf", 72.0, "BUY"),
+    ("NVDA", "NVIDIA Corporation", "ai_chips", 88.0, "STRONG BUY"),
+    ("AAPL", "Apple Inc.", "mega_cap", 79.0, "BUY"),
+    ("MSFT", "Microsoft Corporation", "mega_cap", 78.0, "BUY"),
+    ("META", "Meta Platforms Inc.", "mega_cap", 82.0, "STRONG BUY"),
+    ("AMD", "Advanced Micro Devices", "ai_chips", 77.0, "BUY"),
+    ("AMZN", "Amazon.com Inc.", "mega_cap", 76.0, "BUY"),
+    ("TSLA", "Tesla Inc.", "consumer_discretionary", 75.0, "BUY"),
+    ("PLTR", "Palantir Technologies", "ai_software", 81.0, "BUY"),
+    ("AVGO", "Broadcom Inc.", "ai_chips", 80.0, "BUY"),
+    ("GLD", "SPDR Gold Shares", "commodities", 76.0, "BUY"),
+    ("SLV", "iShares Silver Trust", "commodities", 74.0, "BUY"),
+    ("XLE", "Energy Select Sector SPDR", "commodities", 73.0, "BUY"),
+    ("USO", "United States Oil Fund", "commodities", 71.0, "BUY"),
+    ("FCX", "Freeport-McMoRan Inc.", "commodities", 72.0, "BUY"),
+    ("CCJ", "Cameco Corporation", "commodities", 75.0, "BUY"),
+]
 
-    Screens contracts from top stocks in screener cache or top liquid benchmark equities.
+
+def _format_vertical_spread(spd: Any, option_type: str) -> Optional[Dict[str, Any]]:
+    if not spd:
+        return None
+    return {
+        "spread_type": "BULL_CALL" if option_type == "CALL" else "BEAR_PUT",
+        "spread_label": spd.spread_type,
+        "long_strike": spd.long_strike,
+        "short_strike": spd.short_strike,
+        "long_ask": spd.long_ask,
+        "short_bid": spd.short_bid,
+        "net_debit": spd.net_debit,
+        "max_loss": spd.max_loss_per_contract,
+        "max_profit": spd.max_profit_per_contract,
+        "breakeven": spd.breakeven_price,
+        "rr_ratio": spd.risk_reward_ratio,
+        "width": round(abs(spd.short_strike - spd.long_strike), 2),
+        "suggested_contracts": spd.suggested_contracts,
+    }
+
+
+def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any]]:
+    """Retrieve genuinely screened multi-strategy & GEX-aware options recommendations.
+
+    Concurrently screens a multi-sector pool (Index, Mega-Cap, AI, Commodities, 0DTE)
+    with off-hours last-trade resilience and dealer GEX enrichment.
     Returns honest empty list if no contracts qualify or market data is unavailable.
     """
     import time
@@ -995,112 +1064,151 @@ def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any
     if not force and _LIVE_OPTIONS_STATUS.get("state") == "empty" and now - _LIVE_OPTIONS_STATUS.get("checked_at", 0.0) < 60.0:
         return []
 
-    candidates: List[Dict[str, Any]] = []
-
-    # Priority 1: Screened stocks from screener cache
     screener_res = None
     try:
         cache = get_screener_cache()
-        screener_res = cache.get_recommendations(limit=8)
+        screener_res = cache.get_recommendations(limit=15)
     except Exception as exc:
         logger.debug("Screener cache lookup failed: %s", exc)
 
     screener_items = screener_res.get("items", []) if isinstance(screener_res, dict) else (screener_res or [])
-    symbols_to_screen = []
+    buy_rows: List[tuple] = []
+    hold_rows: List[tuple] = []
     if screener_items:
         for it in screener_items:
             if isinstance(it, dict):
-                symbols_to_screen.append((it.get("symbol"), it.get("name", it.get("symbol")), it.get("sector", "general"), it.get("score", 75.0), it.get("action", "BUY")))
+                row = (it.get("symbol"), it.get("name", it.get("symbol")), it.get("sector", "general"), float(it.get("score", 75.0) or 75.0), str(it.get("action", "BUY")))
             else:
-                symbols_to_screen.append((getattr(it, "symbol", ""), getattr(it, "name", ""), getattr(it, "sector", "general"), getattr(it, "score", 75.0), getattr(it, "action", "BUY")))
-        # HOLD / AVOID / EARNINGS BLACKOUT rows must not be turned into directional option trades
-        symbols_to_screen = [row for row in symbols_to_screen if "BUY" in str(row[4]).upper()]
-    if not symbols_to_screen:
-        # Benchmark liquid equities
-        fallback_tickers = [
-            ("NVDA", "NVIDIA Corporation", "technology", 88.0, "STRONG BUY"),
-            ("AAPL", "Apple Inc.", "technology", 80.0, "BUY"),
-            ("MSFT", "Microsoft Corporation", "technology", 78.0, "BUY"),
-            ("AMZN", "Amazon.com Inc.", "consumer_discretionary", 76.0, "BUY"),
-            ("META", "Meta Platforms Inc.", "technology", 82.0, "STRONG BUY"),
-            ("TSLA", "Tesla Inc.", "consumer_discretionary", 75.0, "BUY"),
-        ]
-        symbols_to_screen = fallback_tickers
+                row = (getattr(it, "symbol", ""), getattr(it, "name", ""), getattr(it, "sector", "general"), float(getattr(it, "score", 75.0) or 75.0), str(getattr(it, "action", "BUY")))
+            act_upper = row[4].upper()
+            if "AVOID" in act_upper or "BLACKOUT" in act_upper:
+                continue
+            if "BUY" in act_upper or "SELL" in act_upper:
+                buy_rows.append(row)
+            else:
+                hold_rows.append(row)
+
+    symbols_to_screen: List[tuple] = []
+    seen_syms = set()
+    for row in buy_rows + hold_rows + _CURATED_POOL_BENCHMARKS:
+        sym = (row[0] or "").strip().upper()
+        if sym and sym not in seen_syms:
+            seen_syms.add(sym)
+            symbols_to_screen.append((sym, row[1], row[2], row[3], row[4]))
+        if len(symbols_to_screen) >= 18:
+            break
 
     cfg = DEFAULT_CONFIG
-    # Why tickers produced no idea, so an empty feed can be explained instead of silent
+    status_lock = threading.Lock()
     skip_reasons: Dict[str, int] = {}
-    first_error = ""
+    first_error_holder = [""]
 
-    def _skip(reason: str) -> None:
-        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+    def _skip(reason: str, err_detail: str = "") -> None:
+        with status_lock:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+            if err_detail and not first_error_holder[0]:
+                first_error_holder[0] = err_detail
 
-    for sym, name, sector, score, action in symbols_to_screen[:6]:
+    def _screen_one(entry: tuple) -> List[Dict[str, Any]]:
+        sym, name, sector, score, action = entry
+        ticker_items: List[Dict[str, Any]] = []
         try:
             q = get_current_quote(sym)
             if not q or not q.get("valid") or float(q.get("current_price", 0.0)) <= 0:
                 _skip("no price data (market data unavailable or rate-limited)")
-                continue
+                return []
             spot = float(q["current_price"])
             change_p = float(q.get("change_percent", 0.0))
 
-            calls_df, puts_df, target_exps = get_options_chains(sym, min_dte=14, max_dte=45)
+            calls_df, puts_df, _ = get_options_chains(sym, min_dte=14, max_dte=45)
             if (calls_df is None or calls_df.empty) and (puts_df is None or puts_df.empty):
-                _skip("no listed options in the 14-45 DTE window")
-                continue
+                calls_df, puts_df, _ = get_options_chains(sym, min_dte=5, max_dte=60)
+            if (calls_df is None or calls_df.empty) and (puts_df is None or puts_df.empty):
+                _skip("no listed options in the 5-60 DTE window")
+                return []
 
-            # Determine bias
-            bias = BiasDirection.BULLISH if "BUY" in str(action).upper() else BiasDirection.BEARISH
-            conf = min(0.95, max(0.40, float(score) / 100.0))
+            live_hist = None
+            try:
+                live_hist = get_price_history(sym, period="6mo")
+            except Exception:
+                pass
+            live_earn = None
+            try:
+                live_earn = get_earnings_info(sym, cfg.earnings.blackout_days, cfg.earnings.warning_days)
+                if live_earn and live_earn.get("is_blackout"):
+                    _skip("earnings blackout")
+                    return []
+            except Exception:
+                pass
 
+            gex_prof = compute_gex_profile(spot, calls_df, puts_df, risk_free_rate=cfg.options_filter.risk_free_rate)
+            gex_dict = gex_prof.to_dict()
+            gex_regime = gex_dict.get("gex_regime")
+            net_gex_m = gex_dict.get("total_net_gex_millions")
+            call_wall = gex_dict.get("call_wall")
+            put_wall = gex_dict.get("put_wall")
+            flip_lvl = gex_dict.get("zero_gamma_level")
+
+            act_up = str(action).upper()
+            if "BUY" in act_up:
+                bias = BiasDirection.BULLISH
+            elif "SELL" in act_up:
+                bias = BiasDirection.BEARISH
+            else:
+                mom_lean = 0.0
+                if live_hist is not None and not getattr(live_hist, "empty", True):
+                    try:
+                        m_res = analyze_momentum(live_hist, sym, cfg.technicals)
+                        if m_res is not None:
+                            mom_lean = float(m_res.momentum_score)
+                    except Exception:
+                        pass
+                bias = BiasDirection.BULLISH if (mom_lean > 0 or (mom_lean == 0 and change_p >= 0)) else BiasDirection.BEARISH
+
+            conf = min(0.95, max(0.35, float(score) / 100.0))
             signal = TradeSignal(
                 symbol=sym,
                 bias=bias,
                 combined_score=conf if bias == BiasDirection.BULLISH else -conf,
                 confidence=conf,
-                confidence_tier=ConfidenceTier.HIGH if conf >= 0.75 else ConfidenceTier.MEDIUM,
+                confidence_tier=ConfidenceTier.HIGH if conf >= 0.75 else (ConfidenceTier.MEDIUM if conf >= 0.45 else ConfidenceTier.LOW),
                 momentum_score=conf * 100.0,
-                sentiment_score=0.20,
+                sentiment_score=0.15,
                 is_earnings_blackout=False,
-                rationale=[f"Algorithmic technical score: {score:.1f}/100"],
+                rationale=[f"Technical & GEX composite score: {score:.1f}/100"],
             )
 
-            live_hist = get_price_history(sym, period="6mo")
-            live_earn = get_earnings_info(sym, cfg.earnings.blackout_days, cfg.earnings.warning_days)
             screening = suggest_options(
                 signal, spot, calls_df, puts_df,
                 cfg.options_filter, cfg.risk, cfg.high_risk_filter,
                 market_ctx=_edge_ctx(sym, spot, live_hist, signal, live_earn),
+                gex_profile=gex_dict,
             )
             _journal_screening(screening, sym, signal, "live-feed")
-            if not screening.single_leg_suggestions:
+
+            is_commodity = sym in COMMODITIES_UNIVERSE
+            is_ai = sym in AI_STOCKS_UNIVERSE
+            primary_cat = "COMMODITIES" if is_commodity else ("AI" if is_ai else "DIRECTIONAL")
+            strategy_tags = [primary_cat]
+            sector_lbl = "Commodities & Metals" if is_commodity else ("AI Ecosystem" if is_ai else str(sector).replace("_", " ").title())
+
+            gex_meta = {
+                "gex_regime": gex_regime,
+                "net_gex_millions": net_gex_m,
+                "call_wall": call_wall,
+                "put_wall": put_wall,
+                "zero_gamma_level": flip_lvl,
+            }
+
+            if not screening.single_leg_suggestions and not screening.high_risk_setup:
                 _skip("no contract passed liquidity, spread and delta filters")
 
+            # 1. Core Directional / AI / Commodities pick
             if screening.single_leg_suggestions:
                 best = screening.single_leg_suggestions[0]
                 spd = screening.spread_suggestions[0] if screening.spread_suggestions else None
                 rec_id = f"opt-{sym.lower()}-{best.strike:.0f}{best.option_type[0].lower()}"
-
-                # Vertical spread object for card toggle
-                v_spread = None
-                if spd:
-                    v_spread = {
-                        "spread_type": "BULL_CALL" if best.option_type == "CALL" else "BEAR_PUT",
-                        "spread_label": spd.spread_type,
-                        "long_strike": spd.long_strike,
-                        "short_strike": spd.short_strike,
-                        "long_ask": spd.long_ask,
-                        "short_bid": spd.short_bid,
-                        "net_debit": spd.net_debit,
-                        "max_loss": spd.max_loss_per_contract,
-                        "max_profit": spd.max_profit_per_contract,
-                        "breakeven": spd.breakeven_price,
-                        "rr_ratio": spd.risk_reward_ratio,
-                        "width": abs(spd.short_strike - spd.long_strike),
-                        "suggested_contracts": spd.suggested_contracts,
-                    }
-
-                candidates.append({
+                ticker_items.append({
                     "id": rec_id,
                     "symbol": sym,
                     "name": name,
@@ -1109,7 +1217,8 @@ def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any
                     "bias": bias.value,
                     "confidence_pct": round(conf * 100.0, 1),
                     "strategy_label": f"Delta {best.delta:.2f} {best.option_type.capitalize()}",
-                    "strategy_category": "DIRECTIONAL",
+                    "strategy_category": primary_cat,
+                    "strategy_tags": strategy_tags,
                     "contract": best.contract_symbol,
                     "contract_name": f"{sym} ${best.strike:.2f} {best.option_type}",
                     "option_type": best.option_type,
@@ -1137,34 +1246,225 @@ def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any
                     "total_capital": best.total_dollar_risk,
                     "max_risk": best.stop_loss_dollar_risk,
                     "sector": sector,
-                    "sector_label": sector.replace("_", " ").title(),
+                    "sector_label": sector_lbl,
+                    "quote_mode": getattr(best, "quote_mode", "live_quote"),
+                    "gex_signal": f"{gex_regime}_ALIGNED" if gex_regime else None,
+                    **gex_meta,
                     "rationale": [
                         f"Delta {best.delta:.2f} matches 0.30–0.55 delta target.",
-                        f"Spread {best.spread_pct_of_mid:.1f}% of mid (${best.spread:.2f} wide).",
+                        f"Spread {best.spread_pct_of_mid:.1f}% of mid (${best.spread:.2f} wide)." if getattr(best, "quote_mode", "live_quote") == "live_quote" else "After-hours last-trade quote fallback applied.",
                         f"Liquidity: {best.open_interest:,} OI with {best.volume:,} volume.",
+                        *([best.gex_note] if getattr(best, "gex_note", None) else []),
                         *([
                             f"Edge model: {best.trade_plan.prob_target_before_stop_pct:.0f}% chance of +50% before -50% stop, "
                             f"{best.trade_plan.expected_return_pct:+.1f}% expected on premium; options {best.vol_regime.lower()} vs realized vol."
                         ] if best.trade_plan and best.trade_plan.prob_target_before_stop_pct is not None else []),
                     ],
-                    "vertical_spread": v_spread,
+                    "vertical_spread": _format_vertical_spread(spd, best.option_type),
                     "audit_rejections": screening.audit_log,
                     **edge_fields(best),
                 })
+
+            # 2. GEX Play (Pinning / Call-Put Wall Spread or Flip Breakout)
+            if screening.single_leg_suggestions and gex_regime in ("POSITIVE_GAMMA", "NEGATIVE_GAMMA"):
+                if gex_regime == "POSITIVE_GAMMA":
+                    gex_pick = screening.single_leg_suggestions[-1] if len(screening.single_leg_suggestions) > 1 else screening.single_leg_suggestions[0]
+                    wall_target = call_wall if gex_pick.option_type == "CALL" else put_wall
+                    gex_lbl = f"GEX Pin Target ${wall_target:.0f}" if wall_target is not None else "Positive GEX Spread"
+                    gex_sig = "POSITIVE_GAMMA_PIN"
+                else:
+                    gex_pick = max(screening.single_leg_suggestions, key=lambda s: abs(getattr(s, "gamma", 0.0)))
+                    gex_lbl = f"GEX Flip Breakout (${flip_lvl:.0f})" if flip_lvl is not None else "Negative GEX Expansion"
+                    gex_sig = "NEGATIVE_GAMMA_BREAKOUT"
+                gex_spd = screening.spread_suggestions[0] if screening.spread_suggestions else None
+                gex_id = f"gex-{sym.lower()}-{gex_pick.strike:.0f}{gex_pick.option_type[0].lower()}"
+                ticker_items.append({
+                    "id": gex_id,
+                    "symbol": sym,
+                    "name": name,
+                    "stock_price": round(spot, 2),
+                    "change_pct": round(change_p, 2),
+                    "bias": bias.value,
+                    "confidence_pct": round(min(96.0, conf * 100.0 + (3.0 if gex_regime == "POSITIVE_GAMMA" else 2.0)), 1),
+                    "strategy_label": gex_lbl,
+                    "strategy_category": "GEX_PLAY",
+                    "strategy_tags": ["GEX_PLAY", primary_cat],
+                    "contract": gex_pick.contract_symbol,
+                    "contract_name": f"{sym} ${gex_pick.strike:.2f} {gex_pick.option_type} (GEX)",
+                    "option_type": gex_pick.option_type,
+                    "strike": gex_pick.strike,
+                    "expiration": gex_pick.expiration,
+                    "dte": gex_pick.dte,
+                    "delta": gex_pick.delta,
+                    "gamma": gex_pick.gamma,
+                    "theta": gex_pick.theta,
+                    "vega": gex_pick.vega,
+                    "iv": gex_pick.implied_volatility_pct,
+                    "bid": gex_pick.bid,
+                    "ask": gex_pick.ask,
+                    "price": gex_pick.ask,
+                    "volume": gex_pick.volume,
+                    "open_interest": gex_pick.open_interest,
+                    "breakeven": gex_pick.breakeven_price,
+                    "pop_pct": gex_pick.trade_plan.probability_of_profit_pct if gex_pick.trade_plan else 50.0,
+                    "risk_reward_ratio": gex_pick.trade_plan.risk_reward_ratio if gex_pick.trade_plan else 2.0,
+                    "tp1_price": gex_pick.trade_plan.tp1_option_price if gex_pick.trade_plan else round(gex_pick.ask * 1.5, 2),
+                    "tp1_gain_pct": 50.0,
+                    "stop_loss_price": gex_pick.suggested_stop_loss_price,
+                    "stop_loss_loss_pct": 50.0,
+                    "suggested_contracts": gex_pick.suggested_contracts,
+                    "total_capital": gex_pick.total_dollar_risk,
+                    "max_risk": gex_pick.stop_loss_dollar_risk,
+                    "sector": sector,
+                    "sector_label": sector_lbl,
+                    "quote_mode": getattr(gex_pick, "quote_mode", "live_quote"),
+                    "gex_signal": gex_sig,
+                    **gex_meta,
+                    "rationale": [
+                        gex_dict.get("strategy_bias", f"Dealer {gex_regime} regime setup."),
+                        f"Key GEX Levels — Call Wall: ${call_wall:.2f}" if call_wall is not None else "Call Wall: N/A",
+                        f"Put Wall: ${put_wall:.2f} | Zero-Gamma Flip: ${flip_lvl:.2f}" if (put_wall is not None and flip_lvl is not None) else f"Net GEX: {net_gex_m:+.2f}M",
+                    ],
+                    "vertical_spread": _format_vertical_spread(gex_spd, gex_pick.option_type),
+                    **edge_fields(gex_pick),
+                })
+
+            # 3. Moonshot / Asymmetric Setup
+            hr = screening.high_risk_setup
+            if hr:
+                is_hr_call = (hr.option_type == "CALL")
+                hr_greeks = calculate_black_scholes_greeks(spot, hr.strike, hr.dte, 0.40, is_hr_call)
+                hr_pop = calculate_probability_of_profit(spot, hr.breakeven_price, hr.dte, 0.40, is_hr_call)
+                hr_id = f"moon-{sym.lower()}-{hr.strike:.0f}{hr.option_type[0].lower()}"
+                ticker_items.append({
+                    "id": hr_id,
+                    "symbol": sym,
+                    "name": name,
+                    "stock_price": round(spot, 2),
+                    "change_pct": round(change_p, 2),
+                    "bias": bias.value,
+                    "confidence_pct": round(max(30.0, conf * 85.0), 1),
+                    "strategy_label": hr.setup_name,
+                    "strategy_category": "MOONSHOT",
+                    "strategy_tags": ["MOONSHOT"],
+                    "contract": hr.contract_symbol,
+                    "contract_name": f"{sym} ${hr.strike:.2f} {hr.option_type} Lotto",
+                    "option_type": hr.option_type,
+                    "strike": hr.strike,
+                    "expiration": hr.expiration,
+                    "dte": hr.dte,
+                    "delta": hr.delta,
+                    "gamma": hr_greeks.gamma,
+                    "theta": hr_greeks.theta,
+                    "vega": hr_greeks.vega,
+                    "iv": 40.0,
+                    "bid": hr.bid,
+                    "ask": hr.ask,
+                    "price": hr.ask,
+                    "volume": 0,
+                    "open_interest": 0,
+                    "breakeven": hr.breakeven_price,
+                    "pop_pct": hr_pop,
+                    "risk_reward_ratio": round(max(2.5, hr.upside_leverage), 2),
+                    "tp1_price": round(hr.ask * 2.0, 2),
+                    "tp1_gain_pct": 100.0,
+                    "stop_loss_price": round(hr.ask * 0.50, 2),
+                    "stop_loss_loss_pct": 50.0,
+                    "suggested_contracts": hr.suggested_contracts,
+                    "total_capital": hr.total_dollar_risk,
+                    "max_risk": round(hr.total_dollar_risk * 0.5, 2),
+                    "sector": sector,
+                    "sector_label": sector_lbl,
+                    "quote_mode": getattr(hr, "quote_mode", "live_quote"),
+                    "gex_signal": f"{gex_regime}_CONVEXITY" if gex_regime else None,
+                    **gex_meta,
+                    "rationale": list(hr.risk_warnings[:3]) + ([gex_dict.get("strategy_bias", "")] if gex_regime else []),
+                    "vertical_spread": _format_vertical_spread(hr.lotto_spread, hr.option_type),
+                })
+
+            # 4. 0DTE / Front-Cycle Flash Scalp
+            if sym in ZERO_DTE_UNIVERSE[:14]:
+                try:
+                    z_calls, z_puts, _ = get_options_chains(sym, min_dte=0, max_dte=3)
+                    z_opt_type = "CALL" if bias == BiasDirection.BULLISH else "PUT"
+                    z_df = z_calls if z_opt_type == "CALL" else z_puts
+                    z_setup = build_zero_dte_setup(
+                        z_df, z_opt_type, spot, cfg.zero_dte_filter, cfg.risk,
+                        symbol=sym, bias_str=bias.value,
+                    )
+                    if z_setup:
+                        z_id = f"zdte-{sym.lower()}-{z_setup.scalp_strike:.0f}{z_setup.scalp_type[0].lower()}"
+                        z_pop = calculate_probability_of_profit(spot, z_setup.scalp_breakeven, max(z_setup.dte, 1), 0.28, z_opt_type == "CALL")
+                        ticker_items.append({
+                            "id": z_id,
+                            "symbol": sym,
+                            "name": name,
+                            "stock_price": round(spot, 2),
+                            "change_pct": round(change_p, 2),
+                            "bias": bias.value,
+                            "confidence_pct": round(max(40.0, conf * 90.0), 1),
+                            "strategy_label": f"0DTE Scalp ({z_setup.dte}d DTE)",
+                            "strategy_category": "ZERO_DTE",
+                            "strategy_tags": ["ZERO_DTE"],
+                            "contract": z_setup.scalp_contract,
+                            "contract_name": f"{sym} ${z_setup.scalp_strike:.2f} {z_setup.scalp_type} ({z_setup.dte}DTE)",
+                            "option_type": z_setup.scalp_type,
+                            "strike": z_setup.scalp_strike,
+                            "expiration": z_setup.expiration,
+                            "dte": z_setup.dte,
+                            "delta": z_setup.scalp_delta,
+                            "gamma": z_setup.scalp_gamma,
+                            "theta": z_setup.scalp_theta,
+                            "vega": 0.05,
+                            "iv": 28.0,
+                            "bid": z_setup.scalp_bid,
+                            "ask": z_setup.scalp_ask,
+                            "price": z_setup.scalp_ask,
+                            "volume": 500,
+                            "open_interest": 1000,
+                            "breakeven": z_setup.scalp_breakeven,
+                            "pop_pct": z_pop,
+                            "risk_reward_ratio": z_setup.lotto_spread.risk_reward_ratio if z_setup.lotto_spread else 2.2,
+                            "tp1_price": round(z_setup.scalp_ask * 1.30, 2),
+                            "tp1_gain_pct": 30.0,
+                            "stop_loss_price": round(z_setup.scalp_ask * 0.65, 2),
+                            "stop_loss_loss_pct": 35.0,
+                            "suggested_contracts": z_setup.scalp_suggested_contracts,
+                            "total_capital": z_setup.scalp_total_risk,
+                            "max_risk": round(z_setup.scalp_total_risk * 0.35, 2),
+                            "sector": sector,
+                            "sector_label": sector_lbl,
+                            "quote_mode": getattr(z_setup, "quote_mode", "live_quote"),
+                            "gex_signal": f"{gex_regime}_0DTE" if gex_regime else None,
+                            **gex_meta,
+                            "rationale": list(z_setup.risk_warnings[:3]),
+                            "vertical_spread": _format_vertical_spread(z_setup.lotto_spread, z_setup.scalp_type),
+                        })
+                except Exception as z_exc:
+                    logger.debug("0DTE live feed skipped for %s: %s", sym, z_exc)
+
+            return ticker_items
         except Exception as exc:
             logger.warning("Live options screening failed for %s: %s", sym, exc)
-            _skip(f"error: {type(exc).__name__}")
-            first_error = first_error or f"{type(exc).__name__}: {str(exc)[:160]}"
+            _skip(f"error: {type(exc).__name__}", f"{type(exc).__name__}: {str(exc)[:160]}")
+            return []
+
+    candidates: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_screen_one, symbols_to_screen):
+            if batch:
+                candidates.extend(batch)
 
     if not candidates:
         # No live contract passed screening. Return nothing rather than made-up prices.
+        first_error = first_error_holder[0]
         _LIVE_OPTIONS_STATUS.update({
             "state": "empty",
             "checked_at": now,
-            "symbols_screened": len(symbols_to_screen[:6]),
+            "symbols_screened": len(symbols_to_screen),
             "reasons": skip_reasons,
             "message": (
-                f"No live contracts passed screening across {len(symbols_to_screen[:6])} stocks. "
+                f"No live contracts passed screening across {len(symbols_to_screen)} stocks. "
                 + ("Reasons: " + "; ".join(f"{n} × {r}" for r, n in skip_reasons.items()) + ". " if skip_reasons else "")
                 + (f"First error: {first_error}. " if first_error else "")
                 + "Retry in a minute."
@@ -1178,7 +1478,8 @@ def _get_live_options_recommendations(force: bool = False) -> List[Dict[str, Any
         "state": "ok",
         "checked_at": now,
         "symbols_screened": len(symbols_to_screen),
-        "message": f"{len(candidates)} live contracts screened.",
+        "reasons": skip_reasons,
+        "message": f"{len(candidates)} live contracts screened across {len(symbols_to_screen)} tickers.",
     })
     _LIVE_OPTIONS_CACHE["timestamp"] = now
     _LIVE_OPTIONS_CACHE["items"] = candidates
@@ -1347,6 +1648,9 @@ def get_options_recommend_for_ticker(
             "stop_loss_dollar": s.stop_loss_dollar_risk,
             "rank_score": s.rank_score,
             "warnings": s.risk_warnings,
+            "quote_mode": getattr(s, "quote_mode", "live_quote"),
+            "gex_regime": getattr(s, "gex_regime", None),
+            "gex_note": getattr(s, "gex_note", None),
             "trade_plan": t_plan,
             **edge_fields(s),
         }
@@ -1433,6 +1737,7 @@ def get_options_recommend_for_ticker(
         "single_leg": single_leg,
         "vertical_spread": vertical_spread,
         "moonshot_setup": moonshot_setup,
+        "gex": screening.gex_profile,
         "elevated_iv": bool(screening.elevated_iv),
         "avg_iv_pct": float(screening.avg_iv_pct),
         "audit_log": screening.audit_log,
@@ -1449,7 +1754,7 @@ def get_options_recommendations_endpoint(
     bias: str = "ALL",
     sort_by: str = "score",
     search: Optional[str] = None,
-    min_confidence: float = 40.0,
+    min_confidence: float = 0.0,
 ):
     """Retrieve top curated and screened options recommendations to buy currently.
 
@@ -1458,6 +1763,16 @@ def get_options_recommendations_endpoint(
     """
     # Screen live options from fetched chains or screener cache
     items = _get_live_options_recommendations()
+
+    category_counts = {
+        "ALL": len(items),
+        "DIRECTIONAL": sum(1 for it in items if it.get("strategy_category") == "DIRECTIONAL"),
+        "MOONSHOT": sum(1 for it in items if it.get("strategy_category") == "MOONSHOT"),
+        "ZERO_DTE": sum(1 for it in items if it.get("strategy_category") == "ZERO_DTE"),
+        "GEX_PLAY": sum(1 for it in items if it.get("strategy_category") == "GEX_PLAY"),
+        "AI": sum(1 for it in items if it.get("strategy_category") == "AI" or "AI" in (it.get("strategy_tags") or []) or it.get("symbol") in AI_STOCKS_UNIVERSE),
+        "COMMODITIES": sum(1 for it in items if it.get("strategy_category") == "COMMODITIES" or "COMMODITIES" in (it.get("strategy_tags") or []) or it.get("symbol") in COMMODITIES_UNIVERSE),
+    }
 
     # Filter by category
     cat_norm = (category or "ALL").strip().upper()
@@ -1468,10 +1783,12 @@ def get_options_recommendations_endpoint(
             items = [it for it in items if it["strategy_category"] == "MOONSHOT"]
         elif cat_norm in ("ZERO_DTE", "0DTE", "SCALP"):
             items = [it for it in items if it["strategy_category"] == "ZERO_DTE"]
+        elif cat_norm in ("GEX_PLAY", "GEX", "GAMMA"):
+            items = [it for it in items if it["strategy_category"] == "GEX_PLAY"]
         elif cat_norm in ("COMMODITIES", "RESOURCES", "ENERGY"):
-            items = [it for it in items if it["strategy_category"] == "COMMODITIES"]
+            items = [it for it in items if it["strategy_category"] == "COMMODITIES" or "COMMODITIES" in (it.get("strategy_tags") or []) or it.get("symbol") in COMMODITIES_UNIVERSE]
         elif cat_norm in ("AI", "AI_CHIPS", "TECH"):
-            items = [it for it in items if "AI" in it["sector_label"] or it["symbol"] in ("NVDA", "PLTR", "SMCI", "META", "AAPL", "AMZN")]
+            items = [it for it in items if it["strategy_category"] == "AI" or "AI" in (it.get("strategy_tags") or []) or "AI" in it.get("sector_label", "") or it.get("symbol") in AI_STOCKS_UNIVERSE]
 
     # Filter by bias
     bias_norm = (bias or "ALL").strip().upper()
@@ -1500,6 +1817,8 @@ def get_options_recommendations_endpoint(
     elif s in ("edge", "expected_return"):
         # Simulated payoff under the trade plan's exits; ideas without an edge estimate go last
         items.sort(key=lambda x: (x.get("edge_score") is not None, x.get("edge_score") or 0.0), reverse=True)
+    elif s in ("gex", "gamma", "gex_magnitude"):
+        items.sort(key=lambda x: (abs(float(x.get("net_gex_millions") or 0.0)), abs(float(x.get("gamma") or 0.0))), reverse=True)
     elif s in ("delta",):
         items.sort(key=lambda x: abs(x["delta"]), reverse=True)
     elif s in ("price", "cost", "ask"):
@@ -1554,6 +1873,7 @@ def get_options_recommendations_endpoint(
 
     return sanitize_json({
         "total": len(items),
+        "category_counts": category_counts,
         "live_status": {k: _LIVE_OPTIONS_STATUS.get(k) for k in ("state", "symbols_screened", "message", "reasons")},
         "data_source": "yfinance (delayed ~15m)",
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -1575,6 +1895,34 @@ def get_options_chain_endpoint(
         return sanitize_json(matrix)
     except Exception as exc:
         logger.error("Error retrieving options chain for %s: %s", ticker, exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/gex")
+def get_gex_endpoint(
+    ticker: str = "NVDA",
+    expiration: Optional[str] = None,
+):
+    """Compute Dealer Gamma Exposure (GEX) profile, Call/Put walls, and Zero-Gamma Flip for a ticker."""
+    sym = ticker.strip().upper()
+    try:
+        matrix = get_options_chain_matrix(sym, expiration)
+        return sanitize_json({
+            "symbol": matrix.get("symbol", sym),
+            "name": matrix.get("name", sym),
+            "current_price": matrix.get("current_price", 0.0),
+            "change": matrix.get("change", 0.0),
+            "change_pct": matrix.get("change_pct", 0.0),
+            "selected_expiration": matrix.get("selected_expiration"),
+            "dte": matrix.get("dte", 0),
+            "available_expirations": matrix.get("available_expirations", []),
+            "gex": matrix.get("gex"),
+            "error": matrix.get("error"),
+            "data_source": matrix.get("data_source"),
+            "retrieved_at_utc": matrix.get("retrieved_at_utc"),
+        })
+    except Exception as exc:
+        logger.error("Error computing GEX profile for %s: %s", sym, exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
 

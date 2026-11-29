@@ -202,6 +202,7 @@ def get_options_chain_matrix(
     """
     from data.price_data import get_current_quote
     from options.suggester import calculate_chain_analytics, build_chain_matrix
+    from options.gex import compute_gex_profile
 
     symbol = symbol.strip().upper().replace(".", "-")
     quote = get_current_quote(symbol)
@@ -236,6 +237,7 @@ def get_options_chain_matrix(
             "dte": 0,
             "analytics": {},
             "strikes": [],
+            "gex": None,
             "error": f"No options available for {symbol}",
             "data_source": "yfinance (15m delayed standard equity / options quotes)",
             "retrieved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -306,6 +308,7 @@ def get_options_chain_matrix(
                 "dte": dte,
                 "analytics": {},
                 "strikes": [],
+                "gex": None,
                 "error": f"No active contracts reported for {symbol} on {target_exp}. Please select another expiration date.",
                 "data_source": "yfinance (15m delayed standard equity / options quotes)",
                 "retrieved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -313,6 +316,39 @@ def get_options_chain_matrix(
 
         analytics = calculate_chain_analytics(spot_price, dte, calls_df, puts_df)
         strikes_matrix = build_chain_matrix(spot_price, calls_df, puts_df, dte)
+
+        gex_full = compute_gex_profile(
+            spot_price, calls_df, puts_df,
+            max_strikes_around_spot=max(60, len(strikes_matrix) + 5),
+        )
+        gex_dict = gex_full.to_dict()
+        gex_by_strike = {round(float(lvl["strike"]), 2): lvl for lvl in gex_dict.get("strikes", [])}
+        for row in strikes_matrix:
+            lvl = gex_by_strike.get(round(float(row["strike"]), 2), {})
+            row["call_gex"] = float(lvl.get("call_gex", 0.0))
+            row["put_gex"] = float(lvl.get("put_gex", 0.0))
+            row["net_gex"] = float(lvl.get("net_gex", 0.0))
+            row["is_call_wall"] = bool(lvl.get("is_call_wall", False))
+            row["is_put_wall"] = bool(lvl.get("is_put_wall", False))
+            row["is_max_gamma"] = bool(lvl.get("is_max_gamma", False))
+
+        # Keep chart strike profile concise (up to 44 strikes near spot + walls)
+        if len(gex_dict.get("strikes", [])) > 44:
+            by_dist = sorted(gex_dict["strikes"], key=lambda x: abs(x["strike"] - spot_price))
+            keep_k = {x["strike"] for x in by_dist[:44]}
+            for w in (gex_dict.get("call_wall"), gex_dict.get("put_wall"), gex_dict.get("max_gamma_strike")):
+                if w is not None:
+                    keep_k.add(w)
+            gex_dict["strikes"] = [lvl for lvl in gex_dict["strikes"] if lvl["strike"] in keep_k]
+
+        analytics.update({
+            "total_net_gex_millions": gex_dict.get("total_net_gex_millions", 0.0),
+            "gex_regime": gex_dict.get("gex_regime", "NEUTRAL"),
+            "call_wall": gex_dict.get("call_wall"),
+            "put_wall": gex_dict.get("put_wall"),
+            "zero_gamma_level": gex_dict.get("zero_gamma_level"),
+            "max_gamma_strike": gex_dict.get("max_gamma_strike"),
+        })
 
         result = {
             "symbol": symbol,
@@ -325,6 +361,7 @@ def get_options_chain_matrix(
             "dte": dte,
             "analytics": analytics,
             "strikes": strikes_matrix,
+            "gex": gex_dict,
             "data_source": "yfinance (15m delayed standard equity / options quotes)",
             "retrieved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "bid_ask_sizes": "unavailable (yfinance standard)",
@@ -345,6 +382,7 @@ def get_options_chain_matrix(
             "dte": dte,
             "analytics": {},
             "strikes": [],
+            "gex": None,
             "error": str(exc),
             "data_source": "yfinance (15m delayed standard equity / options quotes)",
             "retrieved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),

@@ -112,6 +112,9 @@ class OptionSuggestion:
     theta_vs_gamma_ratio: Optional[float] = None # daily theta / daily gamma gain at realized vol (>1: decay wins)
     spans_earnings: bool = False
     earnings_date: Optional[str] = None
+    quote_mode: str = "live_quote"              # "live_quote" or "last_trade"
+    gex_regime: Optional[str] = None
+    gex_note: Optional[str] = None
 
 
 @dataclass
@@ -160,6 +163,7 @@ class HighRiskTradeSetup:
     lotto_spread: Optional[DebitSpreadSuggestion] = None
     risk_warnings: List[str] = field(default_factory=list)
     trade_plan: Optional[Dict[str, Any]] = None
+    quote_mode: str = "live_quote"
 
 
 @dataclass
@@ -202,6 +206,7 @@ class ZeroDteTradeSetup:
     breakeven_velocity_per_hour: float = 0.0
     risk_warnings: List[str] = field(default_factory=list)
     trade_plan: Optional[Dict[str, Any]] = None
+    quote_mode: str = "live_quote"
 
 
 @dataclass
@@ -218,6 +223,7 @@ class ScreeningResult:
     iv_hv_ratio: Optional[float] = None
     vol_regime: str = "UNKNOWN"
     realized_vol_pct: Optional[float] = None
+    gex_profile: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -660,6 +666,7 @@ def rank_and_filter_contracts(
     filter_cfg: Optional[OptionsFilterConfig] = None,
     risk_cfg: Optional[RiskManagementConfig] = None,
     market_ctx: Any = None,
+    gex_profile: Any = None,
 ) -> Tuple[List[OptionSuggestion], Dict[str, int]]:
     """Filter by delta (0.30-0.55), volume, open interest, and spread; then rank candidates.
 
@@ -689,9 +696,11 @@ def rank_and_filter_contracts(
         "rejected_stale": 0,
         "rejected_spans_earnings": 0,
         "passed_strict": 0,
+        "passed_last_trade": 0,
     }
 
     data = df.copy()
+    data["quote_mode"] = "live_quote"
 
     # Pre-calculate Mid Price & Spread % of Mid
     data["mid_price"] = ((data["bid"] + data["ask"]) / 2.0).round(2)
@@ -791,6 +800,32 @@ def rank_and_filter_contracts(
                 continue
             valid_rows.append(r)
 
+    # Off-hours / thin-quote fallback: use lastPrice when bid/ask are 0.0 outside market hours
+    if not valid_rows:
+        logger.info("Live quote filters yielded 0 contracts. Applying off-hours lastPrice fallback.")
+        age_limit = max(max_age, 7) if max_age is not None else None
+        for _, r in data.iterrows():
+            last_px = float(r.get("lastPrice", 0) or 0)
+            oi_val = float(r.get("openInterest", 0) or 0)
+            vol_val = float(r.get("volume", 0) or 0)
+            if last_px < 0.05:
+                continue
+            if oi_val < 10 and vol_val < 5:
+                continue
+            if not (0.18 <= r["abs_delta"] <= 0.70):
+                continue
+            if age_limit is not None and r["quote_age_days"] > age_limit:
+                continue
+            r_copy = r.copy()
+            r_copy["bid"] = round(last_px, 2)
+            r_copy["ask"] = round(last_px, 2)
+            r_copy["mid_price"] = round(last_px, 2)
+            r_copy["spread"] = 0.0
+            r_copy["spread_pct_of_mid"] = 0.0
+            r_copy["quote_mode"] = "last_trade"
+            valid_rows.append(r_copy)
+        audit["passed_last_trade"] = len(valid_rows)
+
     if not valid_rows:
         return [], audit
 
@@ -817,7 +852,32 @@ def rank_and_filter_contracts(
     log_liq = np.log1p(filtered["volume"] + filtered["openInterest"])
     liq_score = (log_liq / 9.5).clip(0.0, 1.0) * 25.0
 
-    filtered["execution_score"] = (delta_score + spread_score + liq_score).round(1)
+    gex_regime_val: Optional[str] = None
+    call_wall_val: Optional[float] = None
+    put_wall_val: Optional[float] = None
+    flip_level_val: Optional[float] = None
+    if gex_profile is not None:
+        if isinstance(gex_profile, dict):
+            gex_regime_val = gex_profile.get("gex_regime")
+            call_wall_val = gex_profile.get("call_wall")
+            put_wall_val = gex_profile.get("put_wall")
+            flip_level_val = gex_profile.get("zero_gamma_level")
+        else:
+            gex_regime_val = getattr(gex_profile, "gex_regime", None)
+            call_wall_val = getattr(gex_profile, "call_wall", None)
+            put_wall_val = getattr(gex_profile, "put_wall", None)
+            flip_level_val = getattr(gex_profile, "zero_gamma_level", None)
+
+    gex_bonus = pd.Series(0.0, index=filtered.index)
+    if gex_regime_val == "POSITIVE_GAMMA":
+        if is_call and call_wall_val is not None:
+            gex_bonus = np.where(filtered["strike"] >= float(call_wall_val), -4.0, np.where(filtered["strike"] > spot_price, 3.0, 0.0))
+        elif not is_call and put_wall_val is not None:
+            gex_bonus = np.where(filtered["strike"] <= float(put_wall_val), -4.0, np.where(filtered["strike"] < spot_price, 3.0, 0.0))
+    elif gex_regime_val == "NEGATIVE_GAMMA":
+        gex_bonus = np.where((filtered["abs_delta"] >= 0.30) & (filtered["abs_delta"] <= 0.55), 3.0, 0.0)
+
+    filtered["execution_score"] = (delta_score + spread_score + liq_score + gex_bonus).clip(0.0, 100.0).round(1)
     filtered["rank_score"] = filtered["execution_score"]
 
     # Edge re-rank: simulate the best execution candidates and blend in their expected payoff
@@ -852,10 +912,15 @@ def rank_and_filter_contracts(
         bid_val = float(row["bid"])
         mid_val = float(row["mid_price"])
         spread_pct = round(float(row["spread_pct_of_mid"]) * 100.0, 1)
+        quote_mode = str(row.get("quote_mode", "live_quote"))
 
         contracts, total_loss, stop_px, stop_dollar = compute_position_sizing(ask_val, risk_cfg)
 
         warnings = []
+        if quote_mode == "last_trade":
+            warnings.append(
+                "After-hours quote fallback: priced from last traded price (live bid/ask unavailable); verify spread at market open."
+            )
         if contracts == 0:
             budget_val = risk_cfg.account_equity * (risk_cfg.max_risk_pct)
             warnings.append(
@@ -898,6 +963,23 @@ def rank_and_filter_contracts(
             warnings.append(
                 f"Edge model expects {sim.expected_return_pct:+.1f}% on premium with these exits - weak setup."
             )
+
+        row_strike = float(row["strike"])
+        gex_note: Optional[str] = None
+        if gex_regime_val:
+            cw_txt = f"${float(call_wall_val):.2f}" if call_wall_val is not None else "N/A"
+            pw_txt = f"${float(put_wall_val):.2f}" if put_wall_val is not None else "N/A"
+            fl_txt = f"${float(flip_level_val):.2f}" if flip_level_val is not None else "N/A"
+            if gex_regime_val == "POSITIVE_GAMMA":
+                if is_call and call_wall_val is not None and row_strike >= float(call_wall_val):
+                    warnings.append(f"Call Wall resistance at {cw_txt} in Positive GEX regime — consider a debit spread or trimming at wall.")
+                elif (not is_call) and put_wall_val is not None and row_strike <= float(put_wall_val):
+                    warnings.append(f"Put Wall support at {pw_txt} in Positive GEX regime — dealer hedging may dampen downside.")
+                gex_note = f"Positive GEX (pinning): Call Wall {cw_txt} / Put Wall {pw_txt} / Flip {fl_txt}."
+            elif gex_regime_val == "NEGATIVE_GAMMA":
+                gex_note = f"Negative GEX (breakout/vol expansion): Flip {fl_txt} / Put Wall {pw_txt} / Call Wall {cw_txt}."
+            else:
+                gex_note = f"Neutral GEX: Call Wall {cw_txt} / Put Wall {pw_txt} / Flip {fl_txt}."
 
         t_plan = build_option_trade_plan(
             spot_price=spot_price,
@@ -964,6 +1046,9 @@ def rank_and_filter_contracts(
                 theta_vs_gamma_ratio=mv.get("theta_vs_gamma_ratio"),
                 spans_earnings=row_spans,
                 earnings_date=earn_date.isoformat() if earn_date else None,
+                quote_mode=quote_mode,
+                gex_regime=gex_regime_val,
+                gex_note=gex_note,
             )
         )
 
@@ -986,22 +1071,21 @@ def build_debit_spread(
         return None
 
     if is_call:
-        partner_candidates = same_exp[
-            (same_exp["strike"] > primary_opt.strike) &
-            (same_exp["bid"] > 0.05)
-        ].sort_values(by="strike", ascending=True)
+        side_df = same_exp[same_exp["strike"] > primary_opt.strike].sort_values(by="strike", ascending=True)
     else:
-        partner_candidates = same_exp[
-            (same_exp["strike"] < primary_opt.strike) &
-            (same_exp["bid"] > 0.05)
-        ].sort_values(by="strike", ascending=False)
+        side_df = same_exp[same_exp["strike"] < primary_opt.strike].sort_values(by="strike", ascending=False)
+
+    partner_candidates = side_df[side_df["bid"] > 0.05]
+    if partner_candidates.empty and "lastPrice" in side_df.columns:
+        partner_candidates = side_df[side_df["lastPrice"] > 0.05]
 
     if partner_candidates.empty:
         return None
 
     partner = partner_candidates.iloc[0]
     short_strike = float(partner["strike"])
-    short_bid = float(partner["bid"])
+    raw_bid = float(partner.get("bid", 0) or 0)
+    short_bid = raw_bid if raw_bid > 0.05 else float(partner.get("lastPrice", 0) or 0)
     width = abs(short_strike - primary_opt.strike)
 
     net_debit = round(primary_opt.ask - short_bid, 2)
@@ -1127,6 +1211,30 @@ def build_high_risk_setup(
             (data["abs_delta"] <= 0.32)
         ].copy()
 
+    quote_mode = "live_quote"
+    if candidates.empty and "lastPrice" in data.columns:
+        fallback_cands = data[
+            (data["lastPrice"] >= 0.05) &
+            ((data["openInterest"] >= 5) | (data["volume"] >= 5)) &
+            (data["abs_delta"] >= 0.12) &
+            (data["abs_delta"] <= 0.32)
+        ].copy()
+        if fallback_cands.empty:
+            fallback_cands = data[
+                (data["lastPrice"] >= 0.05) &
+                ((data["openInterest"] >= 5) | (data["volume"] >= 5)) &
+                (data["abs_delta"] >= 0.10) &
+                (data["abs_delta"] <= 0.38)
+            ].copy()
+        if not fallback_cands.empty:
+            fallback_cands["bid"] = fallback_cands["lastPrice"].round(2)
+            fallback_cands["ask"] = fallback_cands["lastPrice"].round(2)
+            fallback_cands["mid_price"] = fallback_cands["lastPrice"].round(2)
+            fallback_cands["spread"] = 0.0
+            fallback_cands["spread_pct"] = 0.0
+            candidates = fallback_cands
+            quote_mode = "last_trade"
+
     if candidates.empty:
         return None
 
@@ -1165,22 +1273,24 @@ def build_high_risk_setup(
     same_exp = data[data["expiration"] == exp]
     lotto_spread = None
     if is_call:
-        short_partners = same_exp[
+        short_side = same_exp[
             (same_exp["strike"] > strike) &
-            (same_exp["bid"] > 0.05) &
             (same_exp["abs_delta"] < abs(delta_val))
         ].sort_values(by="strike", ascending=True)
     else:
-        short_partners = same_exp[
+        short_side = same_exp[
             (same_exp["strike"] < strike) &
-            (same_exp["bid"] > 0.05) &
             (same_exp["abs_delta"] < abs(delta_val))
         ].sort_values(by="strike", ascending=False)
+    short_partners = short_side[short_side["bid"] > 0.05]
+    if short_partners.empty and "lastPrice" in short_side.columns:
+        short_partners = short_side[short_side["lastPrice"] > 0.05]
 
     if not short_partners.empty:
         partner = short_partners.iloc[0]
         s_strike = float(partner["strike"])
-        s_bid = float(partner["bid"])
+        raw_s_bid = float(partner.get("bid", 0) or 0)
+        s_bid = raw_s_bid if raw_s_bid > 0.05 else float(partner.get("lastPrice", 0) or 0)
         w = abs(s_strike - strike)
         net_d = round(ask_val - s_bid, 2)
         if 0.10 < net_d < w:
@@ -1258,6 +1368,10 @@ def build_high_risk_setup(
         f"⚡ Rapid Theta Decay: {dte} DTE remaining.",
         "⚡ Speculative Capital Only: Uncapped sizing utilizing full trade risk budget.",
     ]
+    if quote_mode == "last_trade":
+        warnings.append(
+            "After-hours quote fallback: priced from last traded price (live bid/ask unavailable)."
+        )
 
     setup_title = f"Asymmetric Moonshot {option_type.capitalize()} ({delta_val:+.2f}Delta)"
 
@@ -1280,6 +1394,7 @@ def build_high_risk_setup(
         lotto_spread=lotto_spread,
         risk_warnings=warnings,
         trade_plan=high_risk_plan,
+        quote_mode=quote_mode,
     )
 
 
@@ -1337,6 +1452,21 @@ def build_zero_dte_setup(
         (cycle_df["bid"] >= zero_dte_cfg.min_bid) &
         (cycle_df["ask"] > cycle_df["bid"])
     ].copy()
+
+    quote_mode = "live_quote"
+    if valid.empty and "lastPrice" in cycle_df.columns:
+        fallback_valid = cycle_df[
+            (cycle_df["lastPrice"] >= 0.05) &
+            ((cycle_df["openInterest"] >= 5) | (cycle_df["volume"] >= 5))
+        ].copy()
+        if not fallback_valid.empty:
+            fallback_valid["bid"] = fallback_valid["lastPrice"].round(2)
+            fallback_valid["ask"] = fallback_valid["lastPrice"].round(2)
+            fallback_valid["mid_price"] = fallback_valid["lastPrice"].round(2)
+            fallback_valid["spread"] = 0.0
+            fallback_valid["spread_pct"] = 0.0
+            valid = fallback_valid
+            quote_mode = "last_trade"
 
     if valid.empty:
         return None
@@ -1513,6 +1643,10 @@ def build_zero_dte_setup(
         f"⚡ Theta Burn Rate: -${abs(s_theta_hr * 100.0):.1f}/hour per contract. Trade moves must occur rapidly.",
         "⚡ Uncapped Trade Risk: Contracts sized strictly to your full trade risk budget.",
     ]
+    if quote_mode == "last_trade":
+        warnings.append(
+            "After-hours quote fallback: priced from last traded price (live bid/ask unavailable)."
+        )
 
     return ZeroDteTradeSetup(
         symbol=symbol or "UNKNOWN",
@@ -1548,6 +1682,7 @@ def build_zero_dte_setup(
         breakeven_velocity_per_hour=velocity_hr,
         risk_warnings=warnings,
         trade_plan=zero_dte_plan,
+        quote_mode=quote_mode,
     )
 
 
@@ -1560,6 +1695,7 @@ def suggest_options(
     risk_cfg: Optional[RiskManagementConfig] = None,
     high_risk_cfg: Optional[HighRiskOptionsFilterConfig] = None,
     market_ctx: Any = None,
+    gex_profile: Any = None,
 ) -> ScreeningResult:
     """Generate filtered options suggestions with Delta targeting, debit spreads, and high-risk setups.
 
@@ -1570,15 +1706,24 @@ def suggest_options(
     risk_cfg = risk_cfg or DEFAULT_CONFIG.risk
     high_risk_cfg = high_risk_cfg or DEFAULT_CONFIG.high_risk_filter
 
+    if gex_profile is None and ((calls_df is not None and not calls_df.empty) or (puts_df is not None and not puts_df.empty)):
+        from options.gex import compute_gex_profile
+        gex_profile = compute_gex_profile(spot_price, calls_df, puts_df, risk_free_rate=filter_cfg.risk_free_rate)
+
+    gex_dict: Optional[Dict[str, Any]] = (
+        gex_profile.to_dict() if hasattr(gex_profile, "to_dict")
+        else (gex_profile if isinstance(gex_profile, dict) else None)
+    )
+
     if signal.bias == BiasDirection.NEUTRAL or signal.is_earnings_blackout:
-        return ScreeningResult()
+        return ScreeningResult(gex_profile=gex_dict)
 
     if signal.bias == BiasDirection.BULLISH:
-        suggestions, audit = rank_and_filter_contracts(calls_df, "CALL", spot_price, filter_cfg, risk_cfg, market_ctx)
+        suggestions, audit = rank_and_filter_contracts(calls_df, "CALL", spot_price, filter_cfg, risk_cfg, market_ctx, gex_profile=gex_dict)
         chain_for_spreads = calls_df
         opt_type = "CALL"
     else:
-        suggestions, audit = rank_and_filter_contracts(puts_df, "PUT", spot_price, filter_cfg, risk_cfg, market_ctx)
+        suggestions, audit = rank_and_filter_contracts(puts_df, "PUT", spot_price, filter_cfg, risk_cfg, market_ctx, gex_profile=gex_dict)
         chain_for_spreads = puts_df
         opt_type = "PUT"
 
@@ -1590,7 +1735,8 @@ def suggest_options(
     if not suggestions:
         return ScreeningResult(
             high_risk_setup=high_risk_setup,
-            audit_log=audit
+            audit_log=audit,
+            gex_profile=gex_dict,
         )
 
     avg_iv = np.mean([s.implied_volatility_pct for s in suggestions])
@@ -1621,6 +1767,7 @@ def suggest_options(
         iv_hv_ratio=iv_hv_ratio,
         vol_regime=regime,
         realized_vol_pct=realized_vol_pct,
+        gex_profile=gex_dict,
     )
 
 

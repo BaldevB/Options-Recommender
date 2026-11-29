@@ -125,3 +125,27 @@ def test_get_available_expirations_retries_on_failure():
         exps = get_available_expirations("TSLA")
         assert exps == ["2026-11-20", "2026-12-18"]
         assert mock_ticker.call_count == 2
+
+
+def test_options_chain_matrix_includes_gex_analytics_and_strike_levels():
+    """get_options_chain_matrix includes top-level gex profile, analytics summary, and per-strike GEX."""
+    mock_quote = {"valid": True, "current_price": 205.0, "name": "Tesla, Inc.", "change": 1.5, "change_percent": 0.74}
+    exp_date = "2026-12-18"
+
+    with patch("data.price_data.get_current_quote", return_value=mock_quote), \
+         patch("data.options_data.get_available_expirations", return_value=[exp_date]), \
+         patch("yfinance.Ticker") as mock_ticker:
+        mock_t = MagicMock()
+        mock_t.option_chain.return_value = _make_mock_chain()
+        mock_ticker.return_value = mock_t
+
+        res = get_options_chain_matrix("TSLA", expiration=exp_date)
+        assert "gex" in res and res["gex"] is not None
+        assert res["gex"]["gex_regime"] in ("POSITIVE_GAMMA", "NEGATIVE_GAMMA", "NEUTRAL")
+        assert "total_net_gex_millions" in res["analytics"]
+        assert "call_wall" in res["analytics"]
+        assert "put_wall" in res["analytics"]
+        assert "zero_gamma_level" in res["analytics"]
+        assert "net_gex" in res["strikes"][0]
+        assert "call_gex" in res["strikes"][0]
+        assert "put_gex" in res["strikes"][0]
